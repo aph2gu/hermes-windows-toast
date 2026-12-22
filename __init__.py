@@ -1,5 +1,9 @@
 """windows-toast: native Windows toast notifications for long Hermes turns, from inside WSL.
 
+Derived from linux-notify (https://github.com/codepilots/hermes-linux-notify, MIT,
+Copyright (c) 2026 Autumn Thomson): the hook timing/gating structure, ``_clip`` and the config
+helpers are adapted from it; the transport is Windows toasts instead of notify-send.
+
 Hooks:
   pre_llm_call    -> records when a turn started (timing only)
   post_llm_call   -> keeps the turn's final reply for the summary

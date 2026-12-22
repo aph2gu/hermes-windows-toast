@@ -47,9 +47,13 @@ Set them under `plugins.entries.windows-toast.settings` in `config.yaml`, or in 
 - The toast is shown by Windows PowerShell (`powershell.exe`, reached over WSL interop) through the WinRT `ToastNotificationManager`, passed the title and body as environment variables (`HERMES_TOAST_TITLE` / `HERMES_TOAST_BODY`), on a short-lived daemon thread so hooks never block the agent.
 - Windows 10/11 only shows toasts for an AppUserModelID that has a Start Menu shortcut. On the first toast the plugin creates `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Hermes Toast.lnk` (a shortcut to `powershell.exe`, doing nothing when launched) and stamps `System.AppUserModel.ID = hermes.windows-toast` on it. No admin rights are needed; the shortcut is what makes the toast appear as **Hermes Toast**.
 
+## Derived from linux-notify
+
+This plugin is **derived from [`linux-notify`](https://github.com/codepilots/hermes-linux-notify)** by Autumn Thomson (MIT, Copyright (c) 2026 Autumn Thomson): its hook structure (`pre_llm_call`/`on_session_end`/`subagent_start` timing and gating), `_clip`, config/skip helpers, duration wording and 5s dedupe are adapted from that plugin, with the transport swapped from Linux `notify-send`/D-Bus to Windows toasts (`powershell.exe` + WinRT `ToastNotificationManager`) for Hermes running inside WSL. The original copyright notice is retained in [LICENSE](LICENSE).
+
 ## Disclosure
 
-- **Spawns a process**: `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <script>` once per notification, with the title and reply summary in its environment.
+- **Spawns a process**: `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <script>` once per notification, with the title and reply summary in its environment. It inherits Hermes's full process environment, **provider keys included** (the plugin reads none of them; PowerShell's are inherited by the child process the same way a terminal command's are).
 - **Writes one file**: the Start Menu shortcut `Hermes Toast.lnk`, only when it does not already exist.
 - **No network calls, no telemetry, no credentials, no other files read.**
 - The toast title and body (the short reply summary) are shown on screen and kept in your Windows notification history, just like any other Windows notification.
