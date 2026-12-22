@@ -1,0 +1,27 @@
+name: windows-toast
+version: 0.1.0
+manifest_version: 2
+description: >-
+  Windows toast notifications from inside WSL when a long Hermes turn finishes. Shows a native
+  Windows notification (title "Hermes: task complete", duration and a short reply summary) for
+  turns that ran at least completion_min_seconds (default 30s). Disclosure: spawns Windows
+  PowerShell (powershell.exe, via WSL interop) to show the toast; creates a Start Menu shortcut
+  named "Hermes Toast.lnk" with AppUserModelID hermes.windows-toast once, because Windows only
+  shows toasts from registered AppUserModelIDs. No network calls, no telemetry, no files read
+  except the shortcut it creates; the reply summary goes only to the local Windows toast.
+author: aph2gu
+license: MIT
+homepage: https://github.com/aph2gu/hermes-windows-toast
+tags: [wsl, windows, notifications, hooks]
+requires_hermes: ">=0.21.6"
+provides_hooks:
+  - pre_llm_call
+  - post_llm_call
+  - on_session_end
+  - subagent_start
+config_schema:
+  completion_min_seconds: {type: int, default: 30, label: "Minimum turn seconds", description: "Only notify for turns that ran at least this long (0 = every turn)"}
+  notify_failures: {type: bool, default: true, label: "Notify on stopped/failed turns", description: "Also notify when a long turn ends without finishing (not for user interrupts)"}
+  show_summary: {type: bool, default: true, label: "Show reply summary", description: "Include a short summary of the final reply in the toast body"}
+  summary_chars: {type: int, default: 80, label: "Summary length", description: "Maximum characters of the reply summary"}
+  skip_platforms: {type: list, default: [cron], label: "Skip platforms", description: "Session platforms that never notify"}
