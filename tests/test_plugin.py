@@ -1,6 +1,7 @@
 """Tests for windows-toast hook logic, with the toast sender stubbed out."""
 
 import importlib.util
+import json
 import pathlib
 
 import pytest
@@ -9,6 +10,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 _spec = importlib.util.spec_from_file_location("windows_toast", ROOT / "__init__.py")
 wt = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wt)
+_REAL_SEND_TOAST = wt._send_toast  # captured before the autouse fixture stubs it out
 
 
 class _Ctx:
@@ -148,3 +150,51 @@ def test_clip_collapses_whitespace_and_truncates():
     assert wt._clip("abcdef", 4) == "abc…"
     assert wt._took(42) == "42s"
     assert wt._took(125) == "2m 05s"
+
+
+class _InlineThread:
+    """Thread stand-in that runs the target immediately (deterministic tests)."""
+
+    def __init__(self, target=None, **_):
+        self._target = target
+
+    def start(self):
+        self._target()
+
+
+def test_toast_text_goes_over_stdin_and_no_environment_is_passed(monkeypatch):
+    """WSL does not forward Hermes env vars to Windows (no WSLENV), so the text must go on stdin."""
+    calls = []
+
+    class _Done:
+        returncode = 0
+        stdout = b""
+        stderr = b""
+
+    def fake_run(cmd, **kw):
+        calls.append((cmd, kw))
+        return _Done()
+
+    monkeypatch.setattr(wt, "_powershell", lambda: "powershell.exe")
+    monkeypatch.setattr(wt.subprocess, "run", fake_run)
+    monkeypatch.setattr(wt.threading, "Thread", _InlineThread)
+
+    _REAL_SEND_TOAST("Hermes: task complete", "Finished in 42s — 中文摘要")
+
+    assert len(calls) == 1
+    cmd, kw = calls[0]
+    assert "-EncodedCommand" in cmd
+    assert kw["env"] == {}  # nothing from Hermes's environment (provider keys included) is passed
+    payload = json.loads(kw["input"].decode("utf-8"))
+    assert payload == {"title": "Hermes: task complete", "body": "Finished in 42s — 中文摘要"}
+    assert "OpenStandardInput" in wt._PS_SCRIPT and "ConvertFrom-Json" in wt._PS_SCRIPT
+    assert "$env:HERMES_TOAST" not in wt._PS_SCRIPT
+
+
+def test_missing_powershell_is_silent(monkeypatch):
+    calls = []
+    monkeypatch.setattr(wt, "_powershell", lambda: None)
+    monkeypatch.setattr(wt.subprocess, "run", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(wt.threading, "Thread", _InlineThread)
+    _REAL_SEND_TOAST("Hermes: task complete", "Finished in 42s")
+    assert calls == []

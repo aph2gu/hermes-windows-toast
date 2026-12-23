@@ -12,16 +12,20 @@ Hooks:
                      at least completion_min_seconds (default 30s)
 
 The toast is shown by Windows PowerShell (powershell.exe, reached through WSL interop) via the
-WinRT ToastNotificationManager. Windows only displays toasts for an AppUserModelID that has a
-Start Menu shortcut, so the first toast creates "%APPDATA%\\Microsoft\\Windows\\Start Menu\\
-Programs\\Hermes Toast.lnk" carrying AppUserModelID ``hermes.windows-toast``. Every PowerShell
-call runs on a short-lived daemon thread, so hooks never block the agent. Nothing leaves the
-machine: no network, no telemetry, only a local toast.
+WinRT ToastNotificationManager. The title and body are sent to PowerShell on stdin as a UTF-8
+JSON object; the child process gets an empty environment (WSL would not forward Hermes variables
+to Windows unless they were named in WSLENV, and this way no provider keys can reach it either).
+Windows only displays toasts for an AppUserModelID that has a Start Menu shortcut, so the first
+toast creates "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Hermes Toast.lnk" carrying
+AppUserModelID ``hermes.windows-toast``. Every PowerShell call runs on a short-lived daemon
+thread, so hooks never block the agent. Nothing leaves the machine: no network, no telemetry,
+only a local toast.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import shutil
@@ -45,9 +49,10 @@ _subagent_sessions: set[str] = set()      # child session ids (never notify)
 _last_done: dict[str, float] = {}         # session_id -> last notify time (dedupe)
 
 # One PowerShell script, compiled once per process and passed via -EncodedCommand. The title and
-# body arrive as environment variables (never interpolated into code), and are XML-escaped in
-# PowerShell. The Start Menu shortcut is created only when missing: it carries the AppUserModelID
-# that lets Windows show the toast under the name "Hermes Toast".
+# body arrive on stdin as a UTF-8 JSON object {"title", "body"} (never interpolated into code, and
+# never passed through the environment: WSL only forwards variables named in WSLENV), and are
+# XML-escaped in PowerShell. The Start Menu shortcut is created only when missing: it carries the
+# AppUserModelID that lets Windows show the toast under the name "Hermes Toast".
 _PS_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $appId = 'hermes.windows-toast'
@@ -98,8 +103,10 @@ public static class HermesToastAumid {
 }
 [Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
-$title = [System.Security.SecurityElement]::Escape([string]$env:HERMES_TOAST_TITLE)
-$body = [System.Security.SecurityElement]::Escape([string]$env:HERMES_TOAST_BODY)
+$reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
+$payload = $reader.ReadToEnd() | ConvertFrom-Json
+$title = [System.Security.SecurityElement]::Escape([string]$payload.title)
+$body = [System.Security.SecurityElement]::Escape([string]$payload.body)
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
 $xml.LoadXml("<toast><visual><binding template=""ToastText02""><text id=""1"">$title</text><text id=""2"">$body</text></binding></visual></toast>")
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
@@ -138,17 +145,20 @@ def _send_toast(title: str, body: str) -> None:
             logger.debug("windows-toast: powershell.exe not found (not WSL/Windows); skipping toast")
             return
         try:
-            env = dict(os.environ)
-            env["HERMES_TOAST_TITLE"] = title
-            env["HERMES_TOAST_BODY"] = body
+            payload = json.dumps({"title": title, "body": body}, ensure_ascii=False).encode("utf-8")
             out = subprocess.run(
                 [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                  "-EncodedCommand", _ENCODED_SCRIPT],
-                env=env, capture_output=True, text=True, timeout=25,
+                # Empty environment on purpose: text goes over stdin, WSL would not forward WSL
+                # variables to Windows without WSLENV anyway, and nothing from Hermes (provider
+                # keys included) reaches the child. Windows supplies PowerShell's own variables
+                # (APPDATA, SystemRoot, ...).
+                env={}, input=payload, capture_output=True, timeout=25,
             )
             if out.returncode != 0:
+                err = (out.stderr or b"").decode("utf-8", "replace").strip()
                 logger.debug("windows-toast: powershell failed (%s): %s",
-                             out.returncode, (out.stderr or "").strip()[:200])
+                             out.returncode, err[:200])
         except Exception as exc:  # never let a notifier break the agent
             logger.debug("windows-toast: toast failed: %s", exc)
 

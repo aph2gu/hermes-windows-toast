@@ -44,7 +44,7 @@ Set them under `plugins.entries.windows-toast.settings` in `config.yaml`, or in 
 ## How it works
 
 - Hooks: `pre_llm_call` records the turn start, `post_llm_call` keeps the final reply, `subagent_start` marks child sessions (never notified), `on_session_end` computes the duration and sends the toast.
-- The toast is shown by Windows PowerShell (`powershell.exe`, reached over WSL interop) through the WinRT `ToastNotificationManager`, passed the title and body as environment variables (`HERMES_TOAST_TITLE` / `HERMES_TOAST_BODY`), on a short-lived daemon thread so hooks never block the agent.
+- The toast is shown by Windows PowerShell (`powershell.exe`, reached over WSL interop) through the WinRT `ToastNotificationManager`, on a short-lived daemon thread so hooks never block the agent. The title and body are sent to PowerShell **on stdin** as a UTF-8 JSON object `{"title", "body"}` (WSL does not forward Hermes environment variables to Windows processes unless they are named in `WSLENV`, so passing the text through the environment would show a blank toast), and the child gets an empty environment — nothing from Hermes, provider keys included, reaches it.
 - Windows 10/11 only shows toasts for an AppUserModelID that has a Start Menu shortcut. On the first toast the plugin creates `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Hermes Toast.lnk` (a shortcut to `powershell.exe`, doing nothing when launched) and stamps `System.AppUserModel.ID = hermes.windows-toast` on it. No admin rights are needed; the shortcut is what makes the toast appear as **Hermes Toast**.
 
 ## Derived from linux-notify
@@ -53,7 +53,7 @@ This plugin is **derived from [`linux-notify`](https://github.com/codepilots/her
 
 ## Disclosure
 
-- **Spawns a process**: `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <script>` once per notification, with the title and reply summary in its environment. It inherits Hermes's full process environment, **provider keys included** (the plugin reads none of them; PowerShell's are inherited by the child process the same way a terminal command's are).
+- **Spawns a process**: `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand <script>` once per notification. The title and reply summary are passed on **stdin** as UTF-8 JSON; the child process gets an empty environment, so no Hermes variables (provider keys included) reach it — Windows provides PowerShell's own variables (`APPDATA`, `SystemRoot`, ...) as usual.
 - **Writes one file**: the Start Menu shortcut `Hermes Toast.lnk`, only when it does not already exist.
 - **No network calls, no telemetry, no credentials, no other files read.**
 - The toast title and body (the short reply summary) are shown on screen and kept in your Windows notification history, just like any other Windows notification.
@@ -70,4 +70,4 @@ This plugin is **derived from [`linux-notify`](https://github.com/codepilots/her
 python -m pytest tests
 ```
 
-The tests cover the timing/gating logic (threshold, summary clipping, subagent and platform skips, failures vs interrupts) with the toast sender stubbed out.
+The tests cover the timing/gating logic (threshold, summary clipping, subagent and platform skips, failures vs interrupts) with the toast sender stubbed out, and that the toast text goes over stdin with no environment passed to PowerShell.

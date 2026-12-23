@@ -1,16 +1,16 @@
 name: windows-toast
-version: 0.1.0
+version: 0.1.1
 manifest_version: 2
 description: >-
   Windows toast notifications from inside WSL when a long Hermes turn finishes. Shows a native
   Windows notification (title "Hermes: task complete", duration and a short reply summary) for
   turns that ran at least completion_min_seconds (default 30s). Derived from linux-notify.
   Disclosure: spawns Windows PowerShell (powershell.exe, via WSL interop) to show the toast,
-  inheriting Hermes's full process environment (provider keys included; the plugin reads none of
-  them); creates a Start Menu shortcut named "Hermes Toast.lnk" with AppUserModelID
-  hermes.windows-toast once, because Windows only shows toasts from registered AppUserModelIDs.
-  No network calls, no telemetry, no files read except the shortcut it creates; the reply summary
-  goes only to the local Windows toast.
+  passing the title and summary on stdin as UTF-8 JSON with an empty environment (no Hermes
+  variables or provider keys are passed to it); creates a Start Menu shortcut named "Hermes
+  Toast.lnk" with AppUserModelID hermes.windows-toast once, because Windows only shows toasts
+  from registered AppUserModelIDs. No network calls, no telemetry, no files read except the
+  shortcut it creates; the reply summary goes only to the local Windows toast.
 author: aph2gu
 license: MIT
 homepage: https://github.com/aph2gu/hermes-windows-toast
