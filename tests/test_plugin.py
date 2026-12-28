@@ -11,6 +11,7 @@ _spec = importlib.util.spec_from_file_location("windows_toast", ROOT / "__init__
 wt = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(wt)
 _REAL_SEND_TOAST = wt._send_toast  # captured before the autouse fixture stubs it out
+_REAL_DISPLAY_LANGUAGE = wt._hermes_display_language  # same for the language seam
 
 
 class _Ctx:
@@ -30,6 +31,7 @@ def _clean_state(monkeypatch):
     for d in (wt._turn_start, wt._last_summary, wt._subagent_sessions, wt._last_done):
         d.clear()
     # Deterministic wording: no Hermes display language, no locale env -> English unless a test sets one.
+    monkeypatch.setattr(wt, "_host_language_reader", None)
     monkeypatch.setattr(wt, "_hermes_display_language", lambda: None)
     for var in ("HERMES_LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
         monkeypatch.delenv(var, raising=False)
@@ -198,6 +200,20 @@ def test_language_resolution_order(monkeypatch):
     monkeypatch.setattr(wt, "_hermes_display_language", lambda: "zh")
     assert wt._resolve_language("auto") == "zh"  # Hermes display language outranks process locale
     assert wt._resolve_language("en") == "en"    # explicit setting wins
+
+
+def test_register_reads_display_language_via_plugin_policy(monkeypatch):
+    class _Policy:
+        def host_setting(self, key):
+            assert key == "display.language"
+            return "zh"
+
+    ctx = _Ctx({})
+    ctx.policy = _Policy()
+    wt.register(ctx)
+    monkeypatch.setattr(wt, "_hermes_display_language", _REAL_DISPLAY_LANGUAGE)
+    assert wt._resolve_language("auto") == "zh"
+    assert wt._resolve_language("en") == "en"
 
 
 def test_chinese_wording_when_language_is_zh(_clean_state):

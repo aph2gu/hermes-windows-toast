@@ -53,6 +53,7 @@ _turn_start: dict[str, float] = {}        # session_id -> monotonic start
 _last_summary: dict[str, str] = {}        # session_id -> last assistant reply
 _subagent_sessions: set[str] = set()      # child session ids (never notify)
 _last_done: dict[str, float] = {}         # session_id -> last notify time (dedupe)
+_host_language_reader = None              # set by register(ctx); reads Hermes' display language
 
 _LINE_WIDTH_DEFAULT = 40                  # display columns: CJK chars count 2, ASCII 1
 _MAX_LINES = 2                            # toast body lines (title is the heading)
@@ -180,10 +181,13 @@ def _normalize_language(value) -> str:
 
 
 def _hermes_display_language() -> str | None:
-    """Hermes' active display language (env > config display.language > 'en'); None outside Hermes."""
+    """Hermes' active display language (``HERMES_LANGUAGE`` > ``display.language``), read through the
+    public host-settings seam wired by :func:`register`; None outside Hermes."""
+    reader = _host_language_reader
+    if reader is None:
+        return None
     try:
-        from agent.i18n import get_language  # type: ignore
-        return get_language()
+        return reader()
     except Exception:
         return None
 
@@ -325,6 +329,18 @@ def _send_toast(title: str, lines: str | list[str]) -> None:
 
 
 def register(ctx) -> None:
+    global _host_language_reader
+
+    def _read_host_language():
+        # Public plugin API (PluginContext.policy / HostPolicy.host_setting): returns
+        # HERMES_LANGUAGE when set, else display.language from the serving profile's config.
+        policy = getattr(ctx, "policy", None)
+        if policy is None:
+            return None
+        return policy.host_setting("display.language")
+
+    _host_language_reader = _read_host_language
+
     def cfg(key, default):
         try:
             val = ctx.get_config(key, default=default)
