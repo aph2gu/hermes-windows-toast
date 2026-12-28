@@ -32,7 +32,7 @@ def _clean_state(monkeypatch):
     clock = [1000.0]
     monkeypatch.setattr(wt.time, "monotonic", lambda: clock[0])
     sent = []
-    monkeypatch.setattr(wt, "_send_toast", lambda title, body: sent.append((title, body)))
+    monkeypatch.setattr(wt, "_send_toast", lambda title, lines: sent.append((title, lines)))
     yield clock, sent
     for d in (wt._turn_start, wt._last_summary, wt._subagent_sessions, wt._last_done):
         d.clear()
@@ -44,21 +44,22 @@ def _plugin(**settings):
     return ctx.hooks
 
 
-def test_long_turn_notifies_with_clipped_summary(_clean_state):
+def test_long_turn_notifies_with_two_line_summary(_clean_state):
     clock, sent = _clean_state
     hooks = _plugin()
     hooks["pre_llm_call"](session_id="s1", platform="tui")
     clock[0] += 42
-    reply = "Done. " + "word " * 60
+    reply = "**Done.** " + "word " * 60
     hooks["post_llm_call"](session_id="s1", assistant_response=reply)
     hooks["on_session_end"](session_id="s1", completed=True, platform="tui")
 
     assert len(sent) == 1
-    title, body = sent[0]
-    assert title == "Hermes: task complete"
-    assert body.startswith("Finished in 42s — Done.")
-    summary = body.split(" — ", 1)[1]
-    assert len(summary) == 80 and summary.endswith("…")
+    title, lines = sent[0]
+    assert title == "Hermes: task complete · 42s"
+    assert len(lines) == 2
+    assert lines[0].startswith("Done.")
+    assert "**" not in " ".join(lines)
+    assert lines[-1].endswith("…")
 
 
 def test_short_turn_is_silent(_clean_state):
@@ -78,7 +79,10 @@ def test_threshold_and_summary_chars_are_configurable(_clean_state):
     hooks["post_llm_call"](session_id="s1", assistant_response="a fairly long reply that will be cut")
     hooks["on_session_end"](session_id="s1", completed=True, platform="cli")
     assert len(sent) == 1
-    assert sent[0][1].endswith("…") and len(sent[0][1].split(" — ", 1)[1]) == 20
+    title, lines = sent[0]
+    assert title == "Hermes: task complete · 7s"
+    assert len(lines) == 1
+    assert lines[0].endswith("…") and len(lines[0]) == 20
 
 
 def test_show_summary_off(_clean_state):
@@ -88,7 +92,7 @@ def test_show_summary_off(_clean_state):
     clock[0] += 60
     hooks["post_llm_call"](session_id="s1", assistant_response="hidden")
     hooks["on_session_end"](session_id="s1", completed=True, platform="tui")
-    assert sent == [("Hermes: task complete", "Finished in 1m 00s")]
+    assert sent == [("Hermes: task complete · 1m 00s", [])]
 
 
 def test_subagent_child_never_notifies(_clean_state):
@@ -114,8 +118,9 @@ def test_interrupted_turn_is_silent_but_failed_turn_notifies(_clean_state):
     hooks["on_session_end"](session_id="s2", completed=False, failed=True,
                             turn_exit_reason="timeout", platform="tui")
     assert len(sent) == 1
-    assert sent[0][0] == "Hermes: task stopped"
-    assert "timeout" in sent[0][1]
+    title, lines = sent[0]
+    assert title == "Hermes: task stopped · 1m 00s"
+    assert lines[0] == "Ended without finishing (timeout)"
 
 
 def test_failures_notify_can_be_disabled(_clean_state):
@@ -152,6 +157,24 @@ def test_clip_collapses_whitespace_and_truncates():
     assert wt._took(125) == "2m 05s"
 
 
+def test_markdown_is_stripped_from_summary():
+    raw = ("## 结果\n- **完成**了 `代码` 与 [链接](https://example.com/path)\n"
+           "```python\nprint('x')\n```\n> 引用 *斜体* ~~删除~~\n| a | b |\n|---|---|\n")
+    lines = wt._summary_lines(raw, 300, 300)
+    text = " ".join(lines)
+    for token in ("**", "`", "##", "](", "~~", "|", "> "):
+        assert token not in text
+    assert "结果" in text and "完成" in text and "代码" in text and "链接" in text
+    assert "https://" not in text
+
+
+def test_two_line_wrapping_by_display_width():
+    assert wt._wrap_lines("abcdefghij", 4, 2) == ["abcd", "efg…"]
+    assert wt._wrap_lines("中文测试一二三四五六", 8, 2) == ["中文测试", "一二三…"]
+    assert wt._wrap_lines("short", 40, 2) == ["short"]
+    assert wt._wrap_lines("", 40, 2) == []
+
+
 class _InlineThread:
     """Thread stand-in that runs the target immediately (deterministic tests)."""
 
@@ -179,15 +202,17 @@ def test_toast_text_goes_over_stdin_and_no_environment_is_passed(monkeypatch):
     monkeypatch.setattr(wt.subprocess, "run", fake_run)
     monkeypatch.setattr(wt.threading, "Thread", _InlineThread)
 
-    _REAL_SEND_TOAST("Hermes: task complete", "Finished in 42s — 中文摘要")
+    _REAL_SEND_TOAST("Hermes: task complete · 42s", ["Finished in 42s", "中文摘要"])
 
     assert len(calls) == 1
     cmd, kw = calls[0]
     assert "-EncodedCommand" in cmd
     assert kw["env"] == {}  # nothing from Hermes's environment (provider keys included) is passed
     payload = json.loads(kw["input"].decode("utf-8"))
-    assert payload == {"title": "Hermes: task complete", "body": "Finished in 42s — 中文摘要"}
+    assert payload == {"title": "Hermes: task complete · 42s",
+                       "lines": ["Finished in 42s", "中文摘要"]}
     assert "OpenStandardInput" in wt._PS_SCRIPT and "ConvertFrom-Json" in wt._PS_SCRIPT
+    assert 'template="ToastGeneric"' in wt._PS_SCRIPT
     assert "$env:HERMES_TOAST" not in wt._PS_SCRIPT
 
 
@@ -196,5 +221,5 @@ def test_missing_powershell_is_silent(monkeypatch):
     monkeypatch.setattr(wt, "_powershell", lambda: None)
     monkeypatch.setattr(wt.subprocess, "run", lambda *a, **k: calls.append(a))
     monkeypatch.setattr(wt.threading, "Thread", _InlineThread)
-    _REAL_SEND_TOAST("Hermes: task complete", "Finished in 42s")
+    _REAL_SEND_TOAST("Hermes: task complete · 42s", "Finished in 42s")
     assert calls == []

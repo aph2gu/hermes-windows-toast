@@ -4,8 +4,8 @@ Native **Windows toast notifications** for long Hermes Agent turns — for Herme
 
 When a turn that ran at least `completion_min_seconds` (default **30s**) finishes, Windows shows a toast:
 
-- **Hermes: task complete** — `Finished in 2m 13s — <first ~80 chars of the final reply>`
-- **Hermes: task stopped** — for long turns that ended without finishing (user interrupts are skipped)
+- **Hermes: task complete · 2m 13s** — up to two lines of plain-text summary of the final reply (markdown markers such as `**`, backticks and `#` are stripped)
+- **Hermes: task stopped · 1m 20s** — for long turns that ended without finishing (user interrupts are skipped)
 
 ## Install
 
@@ -35,8 +35,9 @@ No dependencies, no API keys, no admin rights.
 |---|---|---|---|
 | `completion_min_seconds` | int | `30` | Only notify for turns that ran at least this long (`0` = every turn) |
 | `notify_failures` | bool | `true` | Also notify when a long turn ends without finishing (never for user interrupts) |
-| `show_summary` | bool | `true` | Include a short summary of the final reply in the toast body |
-| `summary_chars` | int | `80` | Maximum characters of the reply summary |
+| `show_summary` | bool | `true` | Include a short plain-text summary of the final reply in the toast body |
+| `summary_chars` | int | `80` | Maximum characters of the reply summary before it is wrapped into two lines |
+| `line_width` | int | `40` | Maximum display columns per toast body line (CJK character = 2 columns); the summary wraps into at most two lines |
 | `skip_platforms` | list | `[cron]` | Session platforms that never notify |
 
 Set them under `plugins.entries.windows-toast.settings` in `config.yaml`, or in the Desktop app's Settings → Plugins form.
@@ -44,7 +45,8 @@ Set them under `plugins.entries.windows-toast.settings` in `config.yaml`, or in 
 ## How it works
 
 - Hooks: `pre_llm_call` records the turn start, `post_llm_call` keeps the final reply, `subagent_start` marks child sessions (never notified), `on_session_end` computes the duration and sends the toast.
-- The toast is shown by Windows PowerShell (`powershell.exe`, reached over WSL interop) through the WinRT `ToastNotificationManager`, on a short-lived daemon thread so hooks never block the agent. The title and body are sent to PowerShell **on stdin** as a UTF-8 JSON object `{"title", "body"}` (WSL does not forward Hermes environment variables to Windows processes unless they are named in `WSLENV`, so passing the text through the environment would show a blank toast), and the child gets an empty environment — nothing from Hermes, provider keys included, reaches it.
+- The toast is shown by Windows PowerShell (`powershell.exe`, reached over WSL interop) through the WinRT `ToastNotificationManager` (adaptive `ToastGeneric` template: a heading plus up to two text lines), on a short-lived daemon thread so hooks never block the agent. The title and body lines are sent to PowerShell **on stdin** as a UTF-8 JSON object `{"title", "lines": [...]}` (WSL does not forward Hermes environment variables to Windows processes unless they are named in `WSLENV`, so passing the text through the environment would show a blank toast), and the child gets an empty environment — nothing from Hermes, provider keys included, reaches it.
+- The final reply is markdown, but toast text is plain, so the summary is flattened before display (code fences, headings, bold/italic/strike marks, inline code, links, quotes, list markers, HTML tags and table pipes are removed) and then wrapped by display width into up to two lines, ellipsized when the reply does not fit.
 - Windows 10/11 only shows toasts for an AppUserModelID that has a Start Menu shortcut. On the first toast the plugin creates `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Hermes Toast.lnk` (a shortcut to `powershell.exe`, doing nothing when launched) and stamps `System.AppUserModel.ID = hermes.windows-toast` on it. No admin rights are needed; the shortcut is what makes the toast appear as **Hermes Toast**.
 
 ## Derived from linux-notify
@@ -70,4 +72,4 @@ This plugin is **derived from [`linux-notify`](https://github.com/codepilots/her
 python -m pytest tests
 ```
 
-The tests cover the timing/gating logic (threshold, summary clipping, subagent and platform skips, failures vs interrupts) with the toast sender stubbed out, and that the toast text goes over stdin with no environment passed to PowerShell.
+The tests cover the timing/gating logic (threshold, summary clipping, subagent and platform skips, failures vs interrupts), markdown stripping and two-line wrapping with the toast sender stubbed out, and that the toast text goes over stdin with no environment passed to PowerShell.

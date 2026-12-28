@@ -12,14 +12,18 @@ Hooks:
                      at least completion_min_seconds (default 30s)
 
 The toast is shown by Windows PowerShell (powershell.exe, reached through WSL interop) via the
-WinRT ToastNotificationManager. The title and body are sent to PowerShell on stdin as a UTF-8
-JSON object; the child process gets an empty environment (WSL would not forward Hermes variables
-to Windows unless they were named in WSLENV, and this way no provider keys can reach it either).
-Windows only displays toasts for an AppUserModelID that has a Start Menu shortcut, so the first
-toast creates "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Hermes Toast.lnk" carrying
-AppUserModelID ``hermes.windows-toast``. Every PowerShell call runs on a short-lived daemon
-thread, so hooks never block the agent. Nothing leaves the machine: no network, no telemetry,
-only a local toast.
+WinRT ToastNotificationManager. The title and body lines are sent to PowerShell on stdin as a
+UTF-8 JSON object; the child process gets an empty environment (WSL would not forward Hermes
+variables to Windows unless they were named in WSLENV, and this way no provider keys can reach
+it either). Windows only displays toasts for an AppUserModelID that has a Start Menu shortcut,
+so the first toast creates "%APPDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Hermes Toast.lnk"
+carrying AppUserModelID ``hermes.windows-toast``. Every PowerShell call runs on a short-lived
+daemon thread, so hooks never block the agent. Nothing leaves the machine: no network, no
+telemetry, only a local toast.
+
+The final reply is markdown; toast text is plain, so the summary is flattened (headings, bold,
+code fences, links, quotes, list markers stripped) and wrapped into up to two lines that fit the
+toast width (``summary_chars`` and ``line_width`` settings).
 """
 
 from __future__ import annotations
@@ -28,10 +32,12 @@ import base64
 import json
 import logging
 import os
+import re
 import shutil
 import subprocess
 import threading
 import time
+import unicodedata
 
 logger = logging.getLogger(__name__)
 
@@ -48,11 +54,15 @@ _last_summary: dict[str, str] = {}        # session_id -> last assistant reply
 _subagent_sessions: set[str] = set()      # child session ids (never notify)
 _last_done: dict[str, float] = {}         # session_id -> last notify time (dedupe)
 
+_LINE_WIDTH_DEFAULT = 40                  # display columns: CJK chars count 2, ASCII 1
+_MAX_LINES = 2                            # toast body lines (title is the heading)
+
 # One PowerShell script, compiled once per process and passed via -EncodedCommand. The title and
-# body arrive on stdin as a UTF-8 JSON object {"title", "body"} (never interpolated into code, and
-# never passed through the environment: WSL only forwards variables named in WSLENV), and are
-# XML-escaped in PowerShell. The Start Menu shortcut is created only when missing: it carries the
-# AppUserModelID that lets Windows show the toast under the name "Hermes Toast".
+# body lines arrive on stdin as a UTF-8 JSON object {"title", "lines": [...]} (never interpolated
+# into code, and never passed through the environment: WSL only forwards variables named in
+# WSLENV), and are XML-escaped in PowerShell. The Start Menu shortcut is created only when
+# missing: it carries the AppUserModelID that lets Windows show the toast under the name
+# "Hermes Toast".
 _PS_SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $appId = 'hermes.windows-toast'
@@ -105,10 +115,21 @@ public static class HermesToastAumid {
 [Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
 $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.Encoding]::UTF8)
 $payload = $reader.ReadToEnd() | ConvertFrom-Json
-$title = [System.Security.SecurityElement]::Escape([string]$payload.title)
-$body = [System.Security.SecurityElement]::Escape([string]$payload.body)
+$texts = @([string]$payload.title)
+foreach ($line in @($payload.lines)) {
+    if ($null -ne $line) { $texts += [string]$line }
+}
+$sb = New-Object System.Text.StringBuilder
+[void]$sb.Append('<toast><visual><binding template="ToastGeneric">')
+$i = 1
+foreach ($t in $texts) {
+    $e = [System.Security.SecurityElement]::Escape($t)
+    [void]$sb.Append('<text id="' + $i + '">' + $e + '</text>')
+    $i++
+}
+[void]$sb.Append('</binding></visual></toast>')
 $xml = New-Object Windows.Data.Xml.Dom.XmlDocument
-$xml.LoadXml("<toast><visual><binding template=""ToastText02""><text id=""1"">$title</text><text id=""2"">$body</text></binding></visual></toast>")
+$xml.LoadXml($sb.ToString())
 $toast = New-Object Windows.UI.Notifications.ToastNotification $xml
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($appId).Show($toast)
 """
@@ -131,21 +152,107 @@ def _clip(text, n: int) -> str:
     return text if len(text) <= n else text[: max(0, n - 1)].rstrip() + "…"
 
 
+def _strip_markdown(text) -> str:
+    """Flatten a markdown reply into one plain line (toast text has no markdown renderer)."""
+    s = str(text or "")
+    s = re.sub(r"```[^\n]*", " ", s)                      # fenced-code delimiters
+    s = re.sub(r"!\[([^\]]*)\]\([^)]*\)", r"\1", s)       # images -> alt text
+    s = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", s)        # links -> link text
+    kept = []
+    for raw in s.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if re.fullmatch(r"(\*\s*){3,}|(-\s*){3,}|(_\s*){3,}", line):
+            continue                                      # horizontal rule
+        if re.fullmatch(r"\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)+\|?", line):
+            continue                                      # table separator row
+        line = re.sub(r"^#{1,6}\s*", "", line)            # heading
+        line = re.sub(r"^>\s*", "", line)                 # block quote
+        line = re.sub(r"^[-*+]\s+", "", line)             # bullet list
+        line = re.sub(r"^\d+[.)]\s+", "", line)           # numbered list
+        kept.append(line)
+    s = " ".join(kept)
+    s = re.sub(r"\*\*(.+?)\*\*", r"\1", s)                # **bold**
+    s = re.sub(r"__(.+?)__", r"\1", s)                    # __bold__
+    s = re.sub(r"~~(.+?)~~", r"\1", s)                    # ~~strike~~
+    s = re.sub(r"(?<![\w*])\*([^*\n]+)\*(?![\w*])", r"\1", s)   # *italic*
+    s = re.sub(r"(?<![\w_])_([^_\n]+)_(?![\w_])", r"\1", s)     # _italic_
+    s = re.sub(r"`([^`]*)`", r"\1", s)                    # `inline code`
+    s = re.sub(r"<[a-zA-Z/][^>]*>", " ", s)               # HTML tags
+    s = s.replace("|", " ")                               # table pipes
+    s = re.sub(r"\\([\\`*_{}\[\]()#+\-.!|>~])", r"\1", s)  # backslash escapes
+    return " ".join(s.split())
+
+
+def _char_width(ch: str) -> int:
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def _text_width(text: str) -> int:
+    return sum(_char_width(ch) for ch in text)
+
+
+def _wrap_lines(text: str, width: int, max_lines: int = _MAX_LINES) -> list[str]:
+    """Wrap text by display width (CJK = 2 columns) into at most max_lines lines,
+    appending an ellipsis to the last line when text does not fit."""
+    width = max(4, int(width))
+    lines: list[str] = []
+    cur = ""
+    used = 0
+    overflow = False
+    for ch in text:
+        w = _char_width(ch)
+        if cur and used + w > width:
+            lines.append(cur.rstrip())
+            cur, used = "", 0
+            if len(lines) == max_lines:
+                overflow = True
+                break
+        cur += ch
+        used += w
+    if not overflow and cur:
+        lines.append(cur.rstrip())
+    if overflow and lines:
+        last = lines[-1]
+        while last and _text_width(last) + 1 > width:
+            last = last[:-1]
+        lines[-1] = last.rstrip() + "…"
+    return lines[:max_lines]
+
+
+def _summary_lines(text, max_chars: int, line_width: int) -> list[str]:
+    """Turn a final reply into up to two plain toast lines."""
+    plain = _strip_markdown(text)
+    if not plain:
+        return []
+    if max_chars > 0 and len(plain) > max_chars:
+        plain = plain[: max(0, max_chars - 1)].rstrip() + "…"
+    return _wrap_lines(plain, line_width)
+
+
 def _took(elapsed: float) -> str:
     secs = int(elapsed)
     mins, secs = divmod(secs, 60)
     return f"{mins}m {secs:02d}s" if mins else f"{secs}s"
 
 
-def _send_toast(title: str, body: str) -> None:
-    """Show one toast on a daemon thread; never raises into the agent."""
+def _send_toast(title: str, lines: str | list[str]) -> None:
+    """Show one toast on a daemon thread; never raises into the agent.
+
+    ``lines`` is up to two plain-text body lines (the title is the toast heading).
+    """
+    if isinstance(lines, str):
+        lines = [lines]
+    lines = [str(line) for line in (lines or []) if str(line).strip()][:_MAX_LINES]
+
     def run() -> None:
         exe = _powershell()
         if not exe:
             logger.debug("windows-toast: powershell.exe not found (not WSL/Windows); skipping toast")
             return
         try:
-            payload = json.dumps({"title": title, "body": body}, ensure_ascii=False).encode("utf-8")
+            payload = json.dumps({"title": title, "lines": lines}, ensure_ascii=False).encode("utf-8")
             out = subprocess.run(
                 [exe, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
                  "-EncodedCommand", _ENCODED_SCRIPT],
@@ -217,14 +324,16 @@ def register(ctx) -> None:
             _last_done[session_id] = now
 
         took = _took(elapsed)
+        line_width = int(cfg("line_width", _LINE_WIDTH_DEFAULT))
         if completed and not failed:
-            body = f"Finished in {took}"
+            lines = []
             if cfg("show_summary", True) and summary:
-                body += f" — {_clip(summary, int(cfg('summary_chars', 80)))}"
-            _send_toast(_TITLE_COMPLETE, body)
+                lines = _summary_lines(summary, int(cfg("summary_chars", 80)), line_width)
+            _send_toast(f"{_TITLE_COMPLETE} · {took}", lines)
         elif cfg("notify_failures", True) and not interrupted:
             reason = f" ({turn_exit_reason})" if turn_exit_reason else ""
-            _send_toast(_TITLE_STOPPED, f"Ended without finishing after {took}{reason}")
+            lines = _wrap_lines(_strip_markdown(f"Ended without finishing{reason}"), line_width)
+            _send_toast(f"{_TITLE_STOPPED} · {took}", lines)
 
     ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("post_llm_call", on_post_llm_call)

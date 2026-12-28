@@ -1,12 +1,13 @@
 name: windows-toast
-version: 0.1.1
+version: 0.1.2
 manifest_version: 2
 description: >-
   Windows toast notifications from inside WSL when a long Hermes turn finishes. Shows a native
-  Windows notification (title "Hermes: task complete", duration and a short reply summary) for
-  turns that ran at least completion_min_seconds (default 30s). Derived from linux-notify.
+  Windows notification (title "Hermes: task complete · <duration>" plus up to two plain-text
+  lines of reply summary) for turns that ran at least completion_min_seconds (default 30s);
+  markdown markers are stripped before display. Derived from linux-notify.
   Disclosure: spawns Windows PowerShell (powershell.exe, via WSL interop) to show the toast,
-  passing the title and summary on stdin as UTF-8 JSON with an empty environment (no Hermes
+  passing the title and summary lines on stdin as UTF-8 JSON with an empty environment (no Hermes
   variables or provider keys are passed to it); creates a Start Menu shortcut named "Hermes
   Toast.lnk" with AppUserModelID hermes.windows-toast once, because Windows only shows toasts
   from registered AppUserModelIDs. No network calls, no telemetry, no files read except the
@@ -24,6 +25,7 @@ provides_hooks:
 config_schema:
   completion_min_seconds: {type: int, default: 30, label: "Minimum turn seconds", description: "Only notify for turns that ran at least this long (0 = every turn)"}
   notify_failures: {type: bool, default: true, label: "Notify on stopped/failed turns", description: "Also notify when a long turn ends without finishing (not for user interrupts)"}
-  show_summary: {type: bool, default: true, label: "Show reply summary", description: "Include a short summary of the final reply in the toast body"}
-  summary_chars: {type: int, default: 80, label: "Summary length", description: "Maximum characters of the reply summary"}
+  show_summary: {type: bool, default: true, label: "Show reply summary", description: "Include a short plain-text summary of the final reply in the toast body"}
+  summary_chars: {type: int, default: 80, label: "Summary length", description: "Maximum characters of the reply summary before it is wrapped into two lines"}
+  line_width: {type: int, default: 40, label: "Toast line width", description: "Maximum display columns per toast body line (CJK character = 2 columns); the summary wraps into at most two lines"}
   skip_platforms: {type: list, default: [cron], label: "Skip platforms", description: "Session platforms that never notify"}
