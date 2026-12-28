@@ -50,7 +50,7 @@ hermes plugins install aph2gu/hermes-windows-toast
 - 钩子：`pre_llm_call` 记录回合开始时间，`post_llm_call` 保存最终回复，`subagent_start` 标记子会话（永不通知），`on_session_end` 计算耗时并发出通知。
 - 通知由 Windows PowerShell（`powershell.exe`，经由 WSL interop）通过 WinRT `ToastNotificationManager` 显示（自适应 `ToastGeneric` 模板：一个标题加最多两行正文），运行在短生命周期的 daemon 线程上，所以钩子不会阻塞 agent。标题和正文行以 UTF-8 JSON `{"title", "lines": [...]}` 经 **stdin** 传给 PowerShell（WSL 不会把 Hermes 的环境变量转发给 Windows 进程，除非写进 `WSLENV`，所以用环境变量传文本会显示成空白通知），子进程拿到的是空环境 —— Hermes 的任何东西（包括模型密钥）都不会传进去。
 - 最终回复是 Markdown，而通知文本是纯文本，所以显示前会把摘要压平（去掉代码围栏、标题、加粗/斜体/删除线标记、行内代码、链接、引用、列表符号、HTML 标签和表格竖线），再按显示宽度换成最多两行，放不下时以省略号结尾。
-- 通知文案（标题、失败提示）跟随 Hermes 当前语言（`display.language`，其次 `HERMES_LANGUAGE`，再次进程 locale），也可用 `language` 设置覆盖。目前内置英文和简体中文，其他语言回落到英文。回复摘要本身永远是模型写的原文。
+- 通知文案（标题、失败提示）跟随 Hermes 当前语言（`HERMES_LANGUAGE` 优先于 `display.language`；只有在 Hermes 之外运行插件时才看进程 locale），也可用 `language` 设置覆盖。目前内置英文和简体中文，其他语言回落到英文。回复摘要本身永远是模型写的原文。
 - Windows 10/11 只显示已注册 AppUserModelID 的通知。第一次发通知时插件会创建 `%APPDATA%\Microsoft\Windows\Start Menu\Programs\Hermes Toast.lnk`（指向 `powershell.exe`、打开即退出的快捷方式），并给它写入 `System.AppUserModel.ID = hermes.windows-toast`。无需管理员权限；正是这个快捷方式让通知显示为 **Hermes Toast**。
 
 ## 派生自 linux-notify
