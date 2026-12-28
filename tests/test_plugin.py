@@ -29,6 +29,10 @@ class _Ctx:
 def _clean_state(monkeypatch):
     for d in (wt._turn_start, wt._last_summary, wt._subagent_sessions, wt._last_done):
         d.clear()
+    # Deterministic wording: no Hermes display language, no locale env -> English unless a test sets one.
+    monkeypatch.setattr(wt, "_hermes_display_language", lambda: None)
+    for var in ("HERMES_LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        monkeypatch.delenv(var, raising=False)
     clock = [1000.0]
     monkeypatch.setattr(wt.time, "monotonic", lambda: clock[0])
     sent = []
@@ -173,6 +177,47 @@ def test_two_line_wrapping_by_display_width():
     assert wt._wrap_lines("中文测试一二三四五六", 8, 2) == ["中文测试", "一二三…"]
     assert wt._wrap_lines("short", 40, 2) == ["short"]
     assert wt._wrap_lines("", 40, 2) == []
+
+
+def test_language_normalization():
+    assert wt._normalize_language("zh") == "zh"
+    assert wt._normalize_language("zh_CN.UTF-8") == "zh"
+    assert wt._normalize_language("ZH-hans") == "zh"
+    assert wt._normalize_language("chinese") == "zh"
+    assert wt._normalize_language("en_US.UTF-8") == "en"
+    assert wt._normalize_language("zh-Hant") == "en"  # Traditional is not covered yet
+    assert wt._normalize_language("") == "en"
+
+
+def test_language_resolution_order(monkeypatch):
+    assert wt._resolve_language("auto") == "en"  # no Hermes language, no locale env
+    monkeypatch.setenv("LANG", "zh_CN.UTF-8")
+    assert wt._resolve_language("auto") == "zh"
+    monkeypatch.setenv("HERMES_LANGUAGE", "en")
+    assert wt._resolve_language("auto") == "en"
+    monkeypatch.setattr(wt, "_hermes_display_language", lambda: "zh")
+    assert wt._resolve_language("auto") == "zh"  # Hermes display language outranks process locale
+    assert wt._resolve_language("en") == "en"    # explicit setting wins
+
+
+def test_chinese_wording_when_language_is_zh(_clean_state):
+    clock, sent = _clean_state
+    hooks = _plugin(language="zh")
+    hooks["pre_llm_call"](session_id="s1", platform="tui")
+    clock[0] += 42
+    hooks["post_llm_call"](session_id="s1", assistant_response="完成")
+    hooks["on_session_end"](session_id="s1", completed=True, platform="tui")
+    title, lines = sent[0]
+    assert title == "Hermes: 任务完成 · 42s"
+    assert lines == ["完成"]
+
+    hooks["pre_llm_call"](session_id="s2", platform="tui")
+    clock[0] += 60
+    hooks["on_session_end"](session_id="s2", completed=False, failed=True,
+                            turn_exit_reason="timeout", platform="tui")
+    title, lines = sent[1]
+    assert title == "Hermes: 任务中止 · 1m 00s"
+    assert lines == ["未完成就结束了（timeout）"]
 
 
 class _InlineThread:

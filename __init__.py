@@ -23,7 +23,9 @@ telemetry, only a local toast.
 
 The final reply is markdown; toast text is plain, so the summary is flattened (headings, bold,
 code fences, links, quotes, list markers stripped) and wrapped into up to two lines that fit the
-toast width (``summary_chars`` and ``line_width`` settings).
+toast width (``summary_chars`` and ``line_width`` settings). Toast wording follows Hermes' display
+language (``display.language``, then ``HERMES_LANGUAGE``); Simplified Chinese strings are built in
+and the ``language`` setting can force ``en`` or ``zh``. Other languages fall back to English.
 """
 
 from __future__ import annotations
@@ -42,8 +44,6 @@ import unicodedata
 logger = logging.getLogger(__name__)
 
 APP_ID = "hermes.windows-toast"
-_TITLE_COMPLETE = "Hermes: task complete"
-_TITLE_STOPPED = "Hermes: task stopped"
 _PS_FALLBACKS = (
     "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
 )
@@ -56,6 +56,25 @@ _last_done: dict[str, float] = {}         # session_id -> last notify time (dedu
 
 _LINE_WIDTH_DEFAULT = 40                  # display columns: CJK chars count 2, ASCII 1
 _MAX_LINES = 2                            # toast body lines (title is the heading)
+
+# Toast wording per language. The reply summary itself is shown in whatever language the model
+# wrote it; only the fixed phrases are translated. Add a dict entry to add a language.
+_STRINGS = {
+    "en": {
+        "complete": "Hermes: task complete",
+        "stopped": "Hermes: task stopped",
+        "ended": "Ended without finishing",
+        "ended_reason": "Ended without finishing ({reason})",
+    },
+    "zh": {
+        "complete": "Hermes: 任务完成",
+        "stopped": "Hermes: 任务中止",
+        "ended": "未完成就结束了",
+        "ended_reason": "未完成就结束了（{reason}）",
+    },
+}
+# Simplified Chinese aliases (Hermes' "zh" plus common tags); everything else resolves to English.
+_ZH_SIMPLIFIED = frozenset({"zh", "zh-cn", "zh-hans", "zh-sg", "chinese", "mandarin"})
 
 # One PowerShell script, compiled once per process and passed via -EncodedCommand. The title and
 # body lines arrive on stdin as a UTF-8 JSON object {"title", "lines": [...]} (never interpolated
@@ -150,6 +169,39 @@ def _powershell() -> str | None:
 def _clip(text, n: int) -> str:
     text = " ".join(str(text or "").split())
     return text if len(text) <= n else text[: max(0, n - 1)].rstrip() + "…"
+
+
+def _normalize_language(value) -> str:
+    """Map a language tag ('zh', 'zh_CN.UTF-8', 'en-US', ...) to a built-in wording language."""
+    key = str(value or "").strip().lower().replace("_", "-")
+    for sep in (".", "@"):
+        key = key.split(sep, 1)[0]
+    return "zh" if key in _ZH_SIMPLIFIED else "en"
+
+
+def _hermes_display_language() -> str | None:
+    """Hermes' active display language (env > config display.language > 'en'); None outside Hermes."""
+    try:
+        from agent.i18n import get_language  # type: ignore
+        return get_language()
+    except Exception:
+        return None
+
+
+def _resolve_language(setting) -> str:
+    """Wording language for the toast: explicit setting, or 'auto' -> Hermes display language ->
+    process locale (HERMES_LANGUAGE, LC_ALL, LC_MESSAGES, LANG) -> English."""
+    value = str(setting or "auto").strip().lower()
+    if value and value not in ("auto", "default"):
+        return _normalize_language(value)
+    detected = _hermes_display_language()
+    if detected:
+        return _normalize_language(detected)
+    for var in ("HERMES_LANGUAGE", "LC_ALL", "LC_MESSAGES", "LANG"):
+        env = os.environ.get(var)
+        if env:
+            return _normalize_language(env)
+    return "en"
 
 
 def _strip_markdown(text) -> str:
@@ -325,15 +377,17 @@ def register(ctx) -> None:
 
         took = _took(elapsed)
         line_width = int(cfg("line_width", _LINE_WIDTH_DEFAULT))
+        strings = _STRINGS[_resolve_language(cfg("language", "auto"))]
         if completed and not failed:
             lines = []
             if cfg("show_summary", True) and summary:
                 lines = _summary_lines(summary, int(cfg("summary_chars", 80)), line_width)
-            _send_toast(f"{_TITLE_COMPLETE} · {took}", lines)
+            _send_toast(f"{strings['complete']} · {took}", lines)
         elif cfg("notify_failures", True) and not interrupted:
-            reason = f" ({turn_exit_reason})" if turn_exit_reason else ""
-            lines = _wrap_lines(_strip_markdown(f"Ended without finishing{reason}"), line_width)
-            _send_toast(f"{_TITLE_STOPPED} · {took}", lines)
+            msg = (strings["ended_reason"].format(reason=turn_exit_reason)
+                   if turn_exit_reason else strings["ended"])
+            lines = _wrap_lines(_strip_markdown(msg), line_width)
+            _send_toast(f"{strings['stopped']} · {took}", lines)
 
     ctx.register_hook("pre_llm_call", on_pre_llm_call)
     ctx.register_hook("post_llm_call", on_post_llm_call)
